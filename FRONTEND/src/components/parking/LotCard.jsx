@@ -1,9 +1,9 @@
-import { MapPin, Car, Star } from 'lucide-react';
+import { MapPin, Car, Star, Navigation } from 'lucide-react';
 import { Link } from 'react-router-dom';
 
 import { normalizeImageUrl, handleImageError } from '../../utils/imageHelper.js';
 
-const LotCard = ({ lot, onMouseEnter, onMouseLeave }) => {
+const LotCard = ({ lot, onMouseEnter, onMouseLeave, onGetDirections }) => {
   const available = lot.availableSlots || 0;
   const total = lot.totalSlots || 1;
   const percentage = Math.round((available / total) * 100);
@@ -76,12 +76,28 @@ const LotCard = ({ lot, onMouseEnter, onMouseLeave }) => {
             </div>
           </div>
 
-          <Link
-            to={`/parking/${lot._id}`}
-            className="block w-full text-center bg-[#063b31] hover:bg-[#042c25] text-white py-2.5 rounded-lg font-semibold transition duration-200 text-sm"
-          >
-            View Details
-          </Link>
+          <div className="flex items-center gap-2">
+            <Link
+              to={`/parking/${lot._id}`}
+              className="flex-1 text-center bg-[#063b31] hover:bg-[#042c25] text-white py-2.5 rounded-lg font-semibold transition duration-200 text-sm"
+            >
+              View Details
+            </Link>
+            {onGetDirections && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onGetDirections(lot);
+                }}
+                title="Show Live Route on Map"
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-lg border border-teal-600/30 bg-teal-50 hover:bg-teal-100 text-teal-800 font-semibold transition duration-200 text-sm shrink-0"
+              >
+                <Navigation className="w-4 h-4" />
+                <span>Route</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

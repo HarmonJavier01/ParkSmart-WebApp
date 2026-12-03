@@ -1,9 +1,37 @@
-import { useCallback, useState, useEffect, useRef } from 'react';
-import { GoogleMap, Marker, Circle, useJsApiLoader, Polygon, InfoWindow } from '@react-google-maps/api';
-import { Compass, Navigation, Eye, MapPin, Layers } from 'lucide-react';
+import { useCallback, useState, useEffect, useRef, useMemo } from 'react';
+import {
+  GoogleMap,
+  Marker,
+  Circle,
+  useJsApiLoader,
+  Polygon,
+  Polyline,
+  InfoWindow
+} from '@react-google-maps/api';
+import {
+  Compass,
+  Navigation,
+  Layers,
+  Route as RouteIcon,
+  Car,
+  Bike,
+  Footprints,
+  X,
+  ChevronDown,
+  ChevronUp,
+  ExternalLink,
+  RefreshCw,
+  AlertCircle,
+  LocateFixed
+} from 'lucide-react';
 import LotMarker from './LotMarker.jsx';
 import SlotMarker from './SlotMarker.jsx';
 import { manaoagBoundary } from '../../constants/manaoagBoundary.js';
+import {
+  computeRoute,
+  haversineMeters,
+  buildGoogleMapsDirectionsUrl
+} from '../../services/routesService.js';
 
 const containerStyle = {
   width: '100%',
@@ -19,6 +47,27 @@ const userBlueDotIcon = `data:image/svg+xml;utf8,${encodeURIComponent(`
     <circle cx="17" cy="17" r="6" fill="#4285F4" />
   </svg>
 `)}`;
+
+const demoOriginIcon = `data:image/svg+xml;utf8,${encodeURIComponent(`
+  <svg xmlns="http://www.w3.org/2000/svg" width="30" height="30" viewBox="0 0 30 30">
+    <circle cx="15" cy="15" r="12" fill="#0f766e" fill-opacity="0.2" />
+    <circle cx="15" cy="15" r="7" fill="#ffffff" />
+    <circle cx="15" cy="15" r="5" fill="#0f766e" />
+  </svg>
+`)}`;
+
+// Nearby Manaoag town center coordinates used only when user chooses "Preview Route" without GPS
+const MANAOAG_PREVIEW_ORIGIN = {
+  lat: 16.04295,
+  lng: 120.48895,
+  label: 'Manaoag Center (Preview)'
+};
+
+const TRAVEL_MODES = [
+  { id: 'DRIVE', label: 'Drive', icon: Car },
+  { id: 'TWO_WHEELER', label: 'Moto', icon: Bike },
+  { id: 'WALK', label: 'Walk', icon: Footprints }
+];
 
 // Helper to calculate center of boundary polygon
 const getPolygonCenter = (coords) => {
@@ -83,7 +132,7 @@ const LCC_SLOT_COORDINATES = {
 
 // Helper to calculate coordinate of each slot inside a parking row line
 const getSlotCoordinates = (lot, slot, index, totalSlots) => {
-  const isLCC = lot?.name && (lot.name.includes("Los Caballeros") || lot.name.includes("LCC"));
+  const isLCC = lot?.name && (lot.name.includes('Los Caballeros') || lot.name.includes('LCC'));
 
   if (isLCC) {
     let slotNum = index + 1;
@@ -99,13 +148,13 @@ const getSlotCoordinates = (lot, slot, index, totalSlots) => {
   let latSpacing = 0.000006;
   let lngSpacing = 0.000018;
 
-  const baseLat = isLCC ? boundaryCenter.lat : (lot?.lat || boundaryCenter.lat);
-  const baseLng = isLCC ? boundaryCenter.lng : (lot?.lng || boundaryCenter.lng);
+  const baseLat = isLCC ? boundaryCenter.lat : lot?.lat || boundaryCenter.lat;
+  const baseLng = isLCC ? boundaryCenter.lng : lot?.lng || boundaryCenter.lng;
 
-  if (lot?.name && lot.name.includes("Church")) {
+  if (lot?.name && lot.name.includes('Church')) {
     latSpacing = 0.000010;
     lngSpacing = 0.000004;
-  } else if (lot?.name && lot.name.includes("Market")) {
+  } else if (lot?.name && lot.name.includes('Market')) {
     latSpacing = 0.000002;
     lngSpacing = 0.000015;
   }
@@ -114,106 +163,163 @@ const getSlotCoordinates = (lot, slot, index, totalSlots) => {
   const startLngOffset = -((totalSlots - 1) / 2) * lngSpacing;
 
   return {
-    lat: baseLat + startLatOffset + (index * latSpacing),
-    lng: baseLng + startLngOffset + (index * lngSpacing)
+    lat: baseLat + startLatOffset + index * latSpacing,
+    lng: baseLng + startLngOffset + index * lngSpacing
   };
 };
-const ParkingMap = ({ lots, slots = null, center = { lat: 16.04527, lng: 120.49119 }, zoom = 15, searchedPlace = null, hoveredLotId = null }) => {
+
+const getLotDestination = (lot) => {
+  if (!lot) return null;
+  const isLCC = lot?.name && (lot.name.includes('Los Caballeros') || lot.name.includes('LCC'));
+  if (isLCC) {
+    return {
+      lat: lot.lat || boundaryCenter.lat,
+      lng: lot.lng || boundaryCenter.lng
+    };
+  }
+  return {
+    lat: lot.lat || boundaryCenter.lat,
+    lng: lot.lng || boundaryCenter.lng
+  };
+};
+
+const ParkingMap = ({
+  lots = [],
+  slots = null,
+  center = { lat: 16.04527, lng: 120.49119 },
+  zoom = 15,
+  searchedPlace = null,
+  hoveredLotId = null,
+  selectedRouteLotId = null,
+  routeRequestNonce = 0,
+  enableDirections = true
+}) => {
   const { isLoaded, loadError } = useJsApiLoader({
     googleMapsApiKey: import.meta.env.VITE_MAPS_API_KEY
   });
 
   const [map, setMap] = useState(null);
   const [userPos, setUserPos] = useState(null);
+  const [demoOrigin, setDemoOrigin] = useState(null);
+  const [geoStatus, setGeoStatus] = useState('idle');
+  const [geoError, setGeoError] = useState(null);
+
   const [isNavigating, setIsNavigating] = useState(false);
+  const [showRoute, setShowRoute] = useState(false);
+  const [routeLotId, setRouteLotId] = useState(selectedRouteLotId);
+  const [travelMode, setTravelMode] = useState('DRIVE');
+  const [routeData, setRouteData] = useState(null);
+  const [routeLoading, setRouteLoading] = useState(false);
+  const [routeError, setRouteError] = useState(null);
+  const [showSteps, setShowSteps] = useState(false);
+  const [routeRefreshKey, setRouteRefreshKey] = useState(0);
+
   const [is3D, setIs3D] = useState(false);
   const [mapTypeId, setMapTypeId] = useState('hybrid');
-  
+
+  const mapRef = useRef(null);
   const watchIdRef = useRef(null);
+  const isNavigatingRef = useRef(false);
+  const userPosRef = useRef(null);
+  const routeAbortRef = useRef(null);
+  const hasFittedRouteRef = useRef(false);
+  const lastRoutedRef = useRef({
+    origin: null,
+    originSource: null,
+    destinationKey: null,
+    travelMode: null,
+    refreshKey: 0,
+    hasRoute: false,
+    timestamp: 0
+  });
+
+  useEffect(() => {
+    isNavigatingRef.current = isNavigating;
+  }, [isNavigating]);
+
+  useEffect(() => {
+    userPosRef.current = userPos;
+  }, [userPos]);
+
+  // Handle parent-triggered route requests (e.g. "Get Directions" button on LotCard or LotDetailPage)
+  useEffect(() => {
+    if (!enableDirections || routeRequestNonce <= 0) return;
+    if (selectedRouteLotId) {
+      setRouteLotId(selectedRouteLotId);
+    }
+    hasFittedRouteRef.current = false;
+    setShowRoute(true);
+  }, [routeRequestNonce, selectedRouteLotId, enableDirections]);
+
+  const requestCurrentLocation = useCallback((shouldCenter = false) => {
+    if (!navigator.geolocation) {
+      setGeoStatus('unavailable');
+      setGeoError('Geolocation is not supported by your browser.');
+      return;
+    }
+
+    setGeoStatus('locating');
+    setGeoError(null);
+
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        const pos = {
+          lat: position.coords.latitude,
+          lng: position.coords.longitude
+        };
+        setUserPos(pos);
+        setDemoOrigin(null);
+        setGeoStatus('ready');
+        setGeoError(null);
+        if (shouldCenter && mapRef.current) {
+          mapRef.current.panTo(pos);
+        }
+      },
+      (error) => {
+        console.warn('Geolocation error:', error.message);
+        setGeoStatus(error.code === 1 ? 'denied' : 'unavailable');
+        setGeoError(
+          error.code === 1
+            ? 'Location access denied. Allow GPS or preview a route from Manaoag Center.'
+            : 'Unable to detect your GPS location right now.'
+        );
+      },
+      { enableHighAccuracy: true, timeout: 7000, maximumAge: 5000 }
+    );
+  }, []);
 
   // Fetch user location automatically on mount
   useEffect(() => {
-    if (navigator.geolocation) {
-      navigator.geolocation.getCurrentPosition(
-        (position) => {
-          setUserPos({
-            lat: position.coords.latitude,
-            lng: position.coords.longitude
-          });
-        },
-        (error) => {
-          console.warn('Geolocation initial load error:', error.message);
-        },
-        { enableHighAccuracy: true, timeout: 5000 }
-      );
-    }
-  }, []);
+    requestCurrentLocation(false);
+  }, [requestCurrentLocation]);
 
-  // Clean up location tracking on unmount
-  useEffect(() => {
-    return () => {
-      if (watchIdRef.current) {
-        navigator.geolocation.clearWatch(watchIdRef.current);
-      }
-      window.removeEventListener('deviceorientation', handleOrientation);
-      window.removeEventListener('deviceorientationabsolute', handleOrientation);
-    };
-  }, []);
-
-  // Handle device orientation to rotate the map
-  const handleOrientation = (event) => {
-    if (!map) return;
+  // Handle device orientation to rotate the map during compass navigation
+  const handleOrientation = useCallback((event) => {
+    if (!mapRef.current) return;
 
     let heading = 0;
-    // iOS Safari
     if (event.webkitCompassHeading !== undefined) {
       heading = event.webkitCompassHeading;
-    }
-    // Android / Standard absolute orientation
-    else if (event.alpha !== undefined) {
+    } else if (event.alpha !== undefined && event.alpha !== null) {
       heading = 360 - event.alpha;
     }
 
-    // Apply rotation to Google Map dynamically
-    map.setHeading(heading);
-  };
-
-  const onLoad = useCallback((mapInstance) => {
-    setMap(mapInstance);
+    mapRef.current.setHeading(heading);
   }, []);
 
-  const onUnmount = useCallback(() => {
-    setMap(null);
-  }, []);
-
-  // Geolocation & Compass Navigation Toggle
-  const toggleNavigationMode = async () => {
-    if (!map) return;
-
-    if (isNavigating) {
-      // Turn off navigation mode
-      setIsNavigating(false);
-      if (watchIdRef.current) {
+  // Continuous live GPS watch whenever routing or navigation mode is active
+  useEffect(() => {
+    if (!showRoute && !isNavigating) {
+      if (watchIdRef.current !== null && navigator.geolocation) {
         navigator.geolocation.clearWatch(watchIdRef.current);
         watchIdRef.current = null;
       }
-      window.removeEventListener('deviceorientation', handleOrientation);
-      window.removeEventListener('deviceorientationabsolute', handleOrientation);
-      
-      // Reset map view to standard top-down north-aligned
-      map.setHeading(0);
-      map.setTilt(0);
-      setIs3D(false);
-    } else {
-      // Turn on navigation mode
-      if (!navigator.geolocation) {
-        alert('Geolocation is not supported by your browser');
-        return;
-      }
+      return;
+    }
 
-      setIsNavigating(true);
+    if (!navigator.geolocation) return;
 
-      // 1. Center on user location and watch positions
+    if (watchIdRef.current === null) {
       watchIdRef.current = navigator.geolocation.watchPosition(
         (position) => {
           const pos = {
@@ -221,20 +327,244 @@ const ParkingMap = ({ lots, slots = null, center = { lat: 16.04527, lng: 120.491
             lng: position.coords.longitude
           };
           setUserPos(pos);
-          map.panTo(pos);
+          setDemoOrigin(null);
+          setGeoStatus('ready');
+          setGeoError(null);
+
+          if (isNavigatingRef.current && mapRef.current) {
+            mapRef.current.panTo(pos);
+          }
         },
         (error) => {
-          console.warn('Geolocation error:', error.message);
+          console.warn('Geolocation watch error:', error.message);
+          if (!userPosRef.current) {
+            setGeoStatus(error.code === 1 ? 'denied' : 'unavailable');
+            setGeoError(
+              error.code === 1
+                ? 'Location access denied. Allow GPS or preview a route from Manaoag Center.'
+                : 'Live GPS signal unavailable.'
+            );
+          }
         },
-        { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+        { enableHighAccuracy: true, timeout: 10000, maximumAge: 2000 }
       );
+    }
 
-      // 2. Set Map to 3D Navigation tilt (45 degrees)
+    return () => {
+      if (watchIdRef.current !== null && navigator.geolocation) {
+        navigator.geolocation.clearWatch(watchIdRef.current);
+        watchIdRef.current = null;
+      }
+    };
+  }, [showRoute, isNavigating]);
+
+  // Clean up orientation listeners and pending route requests on unmount
+  useEffect(() => {
+    return () => {
+      if (watchIdRef.current !== null && navigator.geolocation) {
+        navigator.geolocation.clearWatch(watchIdRef.current);
+      }
+      window.removeEventListener('deviceorientation', handleOrientation, true);
+      window.removeEventListener('deviceorientationabsolute', handleOrientation, true);
+      routeAbortRef.current?.abort();
+    };
+  }, [handleOrientation]);
+
+  const activeRouteLot = useMemo(() => {
+    if (!lots || lots.length === 0) return null;
+    if (routeLotId) {
+      const matched = lots.find((l) => String(l._id) === String(routeLotId));
+      if (matched) return matched;
+    }
+    if (hoveredLotId) {
+      const hovered = lots.find((l) => String(l._id) === String(hoveredLotId));
+      if (hovered) return hovered;
+    }
+    return lots[0];
+  }, [lots, routeLotId, hoveredLotId]);
+
+  const routeDestination = useMemo(() => getLotDestination(activeRouteLot), [activeRouteLot]);
+  const effectiveOrigin = userPos || demoOrigin;
+  const originSource = userPos ? 'gps' : demoOrigin ? 'demo' : null;
+
+  // Compute and dynamically refresh live route via Google Routes API v2
+  useEffect(() => {
+    if (!enableDirections || (!showRoute && !isNavigating)) {
+      routeAbortRef.current?.abort();
+      setRouteData(null);
+      setRouteError(null);
+      setRouteLoading(false);
+      lastRoutedRef.current = {
+        origin: null,
+        originSource: null,
+        destinationKey: null,
+        travelMode: null,
+        refreshKey: 0,
+        hasRoute: false,
+        timestamp: 0
+      };
+      return;
+    }
+
+    if (!effectiveOrigin || !routeDestination) {
+      return;
+    }
+
+    const destinationKey = `${activeRouteLot?._id || activeRouteLot?.name || 'lot'}:${routeDestination.lat}:${routeDestination.lng}`;
+    const movedMeters = haversineMeters(lastRoutedRef.current.origin, effectiveOrigin);
+    const elapsedMs = Date.now() - lastRoutedRef.current.timestamp;
+    const modeChanged = lastRoutedRef.current.travelMode !== travelMode;
+    const destChanged = lastRoutedRef.current.destinationKey !== destinationKey;
+    const sourceChanged = lastRoutedRef.current.originSource !== originSource;
+    const refreshRequested = lastRoutedRef.current.refreshKey !== routeRefreshKey;
+
+    const shouldFetch =
+      !lastRoutedRef.current.hasRoute ||
+      modeChanged ||
+      destChanged ||
+      sourceChanged ||
+      refreshRequested ||
+      (movedMeters >= 25 && elapsedMs >= 8000);
+
+    if (!shouldFetch) return;
+
+    routeAbortRef.current?.abort();
+    const controller = new AbortController();
+    routeAbortRef.current = controller;
+
+    let cancelled = false;
+    setRouteLoading(true);
+    setRouteError(null);
+
+    computeRoute({
+      origin: effectiveOrigin,
+      destination: routeDestination,
+      travelMode,
+      signal: controller.signal
+    })
+      .then((result) => {
+        if (cancelled) return;
+        lastRoutedRef.current = {
+          origin: { lat: effectiveOrigin.lat, lng: effectiveOrigin.lng },
+          originSource,
+          destinationKey,
+          travelMode,
+          refreshKey: routeRefreshKey,
+          hasRoute: true,
+          timestamp: Date.now()
+        };
+        setRouteData(result);
+        setRouteError(null);
+
+        if (
+          !hasFittedRouteRef.current &&
+          mapRef.current &&
+          window.google?.maps &&
+          !isNavigatingRef.current
+        ) {
+          const bounds = new window.google.maps.LatLngBounds();
+          bounds.extend(effectiveOrigin);
+          bounds.extend(routeDestination);
+          result.path.forEach((pt) => bounds.extend(pt));
+          mapRef.current.fitBounds(bounds, { top: 72, right: 64, bottom: 72, left: 64 });
+          hasFittedRouteRef.current = true;
+        }
+      })
+      .catch((err) => {
+        if (cancelled || err.name === 'AbortError') return;
+        console.error('Google Routes API error:', err);
+        setRouteError(err.message || 'Failed to calculate route.');
+      })
+      .finally(() => {
+        if (!cancelled) setRouteLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    enableDirections,
+    showRoute,
+    isNavigating,
+    effectiveOrigin?.lat,
+    effectiveOrigin?.lng,
+    originSource,
+    routeDestination?.lat,
+    routeDestination?.lng,
+    activeRouteLot?._id,
+    activeRouteLot?.name,
+    travelMode,
+    routeRefreshKey
+  ]);
+
+  const onLoad = useCallback((mapInstance) => {
+    mapRef.current = mapInstance;
+    setMap(mapInstance);
+  }, []);
+
+  const onUnmount = useCallback(() => {
+    mapRef.current = null;
+    setMap(null);
+  }, []);
+
+  const handleOpenDirectionsForLot = useCallback((lot) => {
+    if (lot?._id) {
+      setRouteLotId(lot._id);
+    }
+    hasFittedRouteRef.current = false;
+    setShowRoute(true);
+    if (mapRef.current && lot?.lat && lot?.lng) {
+      mapRef.current.panTo({ lat: lot.lat, lng: lot.lng });
+    }
+  }, []);
+
+  const handleToggleRoutePanel = () => {
+    if (showRoute) {
+      setShowRoute(false);
+      setShowSteps(false);
+    } else {
+      hasFittedRouteRef.current = false;
+      setShowRoute(true);
+      if (!userPos && !demoOrigin) {
+        requestCurrentLocation(false);
+      }
+    }
+  };
+
+  // Geolocation & Compass Navigation Toggle
+  const toggleNavigationMode = async () => {
+    if (!map) return;
+
+    if (isNavigating) {
+      setIsNavigating(false);
+      window.removeEventListener('deviceorientation', handleOrientation, true);
+      window.removeEventListener('deviceorientationabsolute', handleOrientation, true);
+
+      map.setHeading(0);
+      map.setTilt(0);
+      setIs3D(false);
+    } else {
+      if (!navigator.geolocation) {
+        alert('Geolocation is not supported by your browser');
+        return;
+      }
+
+      setIsNavigating(true);
+      if (enableDirections) {
+        setShowRoute(true);
+      }
+
+      if (userPos) {
+        map.panTo(userPos);
+      }
+
       map.setTilt(45);
       setIs3D(true);
 
-      // 3. Request iOS DeviceOrientation permissions if needed, then listen for orientation
-      if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+      if (
+        typeof DeviceOrientationEvent !== 'undefined' &&
+        typeof DeviceOrientationEvent.requestPermission === 'function'
+      ) {
         try {
           const permission = await DeviceOrientationEvent.requestPermission();
           if (permission === 'granted') {
@@ -246,7 +576,6 @@ const ParkingMap = ({ lots, slots = null, center = { lat: 16.04527, lng: 120.491
           console.error('Error requesting orientation permission:', e);
         }
       } else {
-        // Android or non-iOS browsers
         if ('ondeviceorientationabsolute' in window) {
           window.addEventListener('deviceorientationabsolute', handleOrientation, true);
         } else {
@@ -261,14 +590,6 @@ const ParkingMap = ({ lots, slots = null, center = { lat: 16.04527, lng: 120.491
     if (mapTypeId === 'roadmap') setMapTypeId('terrain');
     else if (mapTypeId === 'terrain') setMapTypeId('hybrid');
     else setMapTypeId('roadmap');
-  };
-
-  // Manual 3D Tilt Toggle
-  const toggle3D = () => {
-    if (!map) return;
-    const new3D = !is3D;
-    setIs3D(new3D);
-    map.setTilt(new3D ? 45 : 0);
   };
 
   if (loadError) {
@@ -290,6 +611,8 @@ const ParkingMap = ({ lots, slots = null, center = { lat: 16.04527, lng: 120.491
     );
   }
 
+  const routeActive = enableDirections && (showRoute || isNavigating);
+
   return (
     <div className="relative w-full h-full">
       <GoogleMap
@@ -307,7 +630,7 @@ const ParkingMap = ({ lots, slots = null, center = { lat: 16.04527, lng: 120.491
           mapTypeControl: false,
           streetViewControl: false,
           fullscreenControl: true,
-          gestureHandling: 'greedy', // Fluid multi-touch navigation
+          gestureHandling: 'greedy',
           styles: [
             {
               featureType: 'poi',
@@ -332,15 +655,18 @@ const ParkingMap = ({ lots, slots = null, center = { lat: 16.04527, lng: 120.491
             }}
           />
         )}
+
         {/* Draw circle boundary scope for every parking lot on the map */}
         {lots.map((lot) => {
-          const isLCC = lot?.name && (lot.name.includes("Los Caballeros") || lot.name.includes("LCC"));
-          const circleCenter = isLCC ? boundaryCenter : { lat: lot.lat || boundaryCenter.lat, lng: lot.lng || boundaryCenter.lng };
+          const isLCC = lot?.name && (lot.name.includes('Los Caballeros') || lot.name.includes('LCC'));
+          const circleCenter = isLCC
+            ? boundaryCenter
+            : { lat: lot.lat || boundaryCenter.lat, lng: lot.lng || boundaryCenter.lng };
           return (
             <Circle
               key={`boundary-${lot._id}`}
               center={circleCenter}
-              radius={lots.length === 1 ? 42 : 50} // Centered right on the boundary box
+              radius={lots.length === 1 ? 42 : 50}
               options={{
                 strokeColor: '#0d9488',
                 strokeOpacity: 0.7,
@@ -354,35 +680,50 @@ const ParkingMap = ({ lots, slots = null, center = { lat: 16.04527, lng: 120.491
           );
         })}
 
+        {/* Render Google Routes API v2 Polyline */}
+        {routeActive && routeData?.path?.length > 1 && (
+          <>
+            <Polyline
+              path={routeData.path}
+              options={{
+                strokeColor: '#064e3b',
+                strokeOpacity: 0.9,
+                strokeWeight: 8,
+                geodesic: true,
+                zIndex: 9
+              }}
+            />
+            <Polyline
+              path={routeData.path}
+              options={{
+                strokeColor: '#14b8a6',
+                strokeOpacity: 1,
+                strokeWeight: 5,
+                geodesic: true,
+                zIndex: 10
+              }}
+            />
+          </>
+        )}
+
         {slots && slots.length > 0 ? (
-          // Slot-level detail view: render individual slots as red/green circular markers in the custom layout
+          // Slot-level detail view: render individual slots as red/green circular markers
           slots.map((slot, index) => {
             const pos = getSlotCoordinates(lots[0], slot, index, slots.length);
-            return (
-              <SlotMarker
-                key={slot._id || index}
-                slot={slot}
-                position={pos}
-              />
-            );
+            return <SlotMarker key={slot._id || index} slot={slot} position={pos} />;
           })
         ) : (
           // General view: render standard lot markers
           lots.map((lot) => (
-            <LotMarker 
-              key={lot._id} 
-              lot={lot} 
+            <LotMarker
+              key={lot._id}
+              lot={lot}
               isHovered={hoveredLotId === lot._id}
-              onGetDirections={() => {
-                setShowRoute(true);
-                if (map) {
-                  map.panTo({ lat: lot.lat, lng: lot.lng });
-                }
-              }}
+              onGetDirections={() => handleOpenDirectionsForLot(lot)}
             />
           ))
         )}
-        
+
         {/* Searched Place Marker */}
         {searchedPlace && (
           <Marker
@@ -391,7 +732,20 @@ const ParkingMap = ({ lots, slots = null, center = { lat: 16.04527, lng: 120.491
               url: 'https://maps.google.com/mapfiles/ms/icons/blue-dot.png',
               scaledSize: { width: 40, height: 40 }
             }}
-            animation={1} // Animation.DROP fallback literal
+            animation={1}
+          />
+        )}
+
+        {/* Preview Demo Origin Marker when GPS is unavailable */}
+        {!userPos && demoOrigin && routeActive && (
+          <Marker
+            position={{ lat: demoOrigin.lat, lng: demoOrigin.lng }}
+            title={demoOrigin.label}
+            icon={{
+              url: demoOriginIcon,
+              scaledSize: new window.google.maps.Size(30, 30),
+              anchor: new window.google.maps.Point(15, 15)
+            }}
           />
         )}
 
@@ -402,7 +756,7 @@ const ParkingMap = ({ lots, slots = null, center = { lat: 16.04527, lng: 120.491
               position={userPos}
               icon={{
                 url: userBlueDotIcon,
-                scaledSize: { width: 34, height: 34 },
+                scaledSize: new window.google.maps.Size(34, 34),
                 anchor: new window.google.maps.Point(17, 17)
               }}
             />
@@ -421,10 +775,264 @@ const ParkingMap = ({ lots, slots = null, center = { lat: 16.04527, lng: 120.491
             )}
           </>
         )}
-
       </GoogleMap>
 
-      {/* Premium Floating Navigation & Perspective HUD Panel */}
+      {/* Live Google Routes API HUD Panel */}
+      {routeActive && activeRouteLot && (
+        <div className="absolute top-4 left-4 z-20 w-72 sm:w-80 max-w-[calc(100%-2rem)] bg-white/95 backdrop-blur-md rounded-2xl shadow-xl border border-teal-500/20 font-outfit overflow-hidden">
+          {/* Header */}
+          <div className="px-4 py-3 bg-gradient-to-r from-[#063b31] to-teal-700 text-white flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                <span className="text-[10px] font-bold uppercase tracking-wider text-teal-100">
+                  Live Routes API
+                </span>
+              </div>
+              <h4 className="font-bold text-sm truncate mt-0.5">{activeRouteLot.name}</h4>
+            </div>
+            <button
+              onClick={() => {
+                setShowRoute(false);
+                setShowSteps(false);
+                if (isNavigating) {
+                  toggleNavigationMode();
+                }
+              }}
+              className="p-1 rounded-full hover:bg-white/15 text-teal-100 hover:text-white transition shrink-0"
+              title="Close Directions"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* Travel Mode Switcher */}
+          <div className="px-3 pt-2.5 pb-2 border-b border-gray-100 flex items-center gap-1.5 bg-gray-50/70">
+            {TRAVEL_MODES.map((mode) => {
+              const Icon = mode.icon;
+              const isSelected = travelMode === mode.id;
+              return (
+                <button
+                  key={mode.id}
+                  onClick={() => {
+                    hasFittedRouteRef.current = false;
+                    setTravelMode(mode.id);
+                  }}
+                  className={`flex-1 flex items-center justify-center gap-1 py-1.5 px-2 rounded-xl text-xs font-bold transition ${
+                    isSelected
+                      ? 'bg-teal-600 text-white shadow-sm'
+                      : 'bg-white text-gray-600 hover:bg-gray-100 border border-gray-200/70'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span>{mode.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Body */}
+          <div className="p-3.5 space-y-3">
+            {!effectiveOrigin ? (
+              <div className="space-y-2.5 text-xs">
+                <div className="flex items-start gap-2 text-amber-700 bg-amber-50 border border-amber-200/70 rounded-xl p-2.5">
+                  <LocateFixed className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                  <p className="leading-snug font-medium">
+                    {geoStatus === 'locating'
+                      ? 'Detecting your live GPS location…'
+                      : geoError || 'Enable GPS location to calculate a real-time route.'}
+                  </p>
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    onClick={() => requestCurrentLocation(true)}
+                    className="flex-1 py-2 px-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs transition flex items-center justify-center gap-1"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Retry GPS</span>
+                  </button>
+                  <button
+                    onClick={() => {
+                      hasFittedRouteRef.current = false;
+                      setDemoOrigin(MANAOAG_PREVIEW_ORIGIN);
+                    }}
+                    className="flex-1 py-2 px-3 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold text-xs transition"
+                  >
+                    Preview Route
+                  </button>
+                </div>
+              </div>
+            ) : routeLoading && !routeData ? (
+              <div className="flex items-center gap-2.5 py-2 text-xs text-gray-600 font-semibold">
+                <div className="w-4 h-4 border-2 border-teal-600 border-t-transparent rounded-full animate-spin shrink-0" />
+                <span>Computing live traffic route…</span>
+              </div>
+            ) : routeError ? (
+              <div className="space-y-2.5 text-xs">
+                <div className="flex items-start gap-2 text-red-700 bg-red-50 border border-red-200 rounded-xl p-2.5">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                  <p className="leading-snug font-medium">{routeError}</p>
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    onClick={() => {
+                      hasFittedRouteRef.current = false;
+                      setRouteRefreshKey((k) => k + 1);
+                    }}
+                    className="flex-1 py-2 px-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs transition flex items-center justify-center gap-1"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Retry</span>
+                  </button>
+                  {routeDestination && (
+                    <a
+                      href={buildGoogleMapsDirectionsUrl(effectiveOrigin, routeDestination, travelMode)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex-1 py-2 px-3 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold text-xs transition flex items-center justify-center gap-1"
+                    >
+                      <span>Google Maps</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                </div>
+              </div>
+            ) : routeData ? (
+              <>
+                {/* ETA & Distance */}
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="flex items-baseline gap-2">
+                      <span className="text-xl font-black text-[#063b31]">
+                        {routeData.durationText}
+                      </span>
+                      <span className="text-xs font-bold text-gray-500">
+                        ({routeData.distanceText})
+                      </span>
+                    </div>
+                    <p className="text-[11px] font-semibold text-gray-500 flex items-center gap-1.5 mt-0.5">
+                      {demoOrigin && !userPos ? (
+                        <>
+                          <span className="text-amber-600 font-bold">Preview origin</span>
+                          <button
+                            onClick={() => requestCurrentLocation(false)}
+                            className="text-teal-600 hover:underline font-bold"
+                          >
+                            Use GPS
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full ${
+                              routeLoading ? 'bg-amber-400 animate-ping' : 'bg-emerald-500'
+                            }`}
+                          />
+                          <span>
+                            {routeData.hasTrafficDelay
+                              ? 'Traffic-aware ETA • Heavy traffic'
+                              : travelMode === 'WALK'
+                                ? 'Live GPS walking route'
+                                : 'Traffic-aware live ETA'}
+                          </span>
+                        </>
+                      )}
+                    </p>
+                  </div>
+
+                  <button
+                    onClick={() => {
+                      hasFittedRouteRef.current = false;
+                      setRouteRefreshKey((k) => k + 1);
+                    }}
+                    title="Refresh live route"
+                    className="p-2 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-600 transition shrink-0"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${routeLoading ? 'animate-spin' : ''}`} />
+                  </button>
+                </div>
+
+                {/* Next Turn Instruction */}
+                {routeData.steps.length > 0 && (
+                  <div className="bg-teal-50/70 border border-teal-100 rounded-xl p-2.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-extrabold uppercase tracking-wider text-teal-700">
+                        Next step • {routeData.steps[0].distanceText}
+                      </span>
+                      {routeData.steps.length > 1 && (
+                        <button
+                          onClick={() => setShowSteps((prev) => !prev)}
+                          className="text-[11px] font-bold text-teal-700 hover:text-teal-900 flex items-center gap-0.5"
+                        >
+                          <span>
+                            {showSteps ? 'Hide' : `Steps (${routeData.steps.length})`}
+                          </span>
+                          {showSteps ? (
+                            <ChevronUp className="w-3.5 h-3.5" />
+                          ) : (
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-gray-800 font-semibold mt-1 leading-snug">
+                      {routeData.steps[0].instruction}
+                    </p>
+                  </div>
+                )}
+
+                {/* Expandable Turn-by-Turn List */}
+                {showSteps && routeData.steps.length > 1 && (
+                  <div className="max-h-40 overflow-y-auto divide-y divide-gray-100 border border-gray-100 rounded-xl bg-white px-2.5">
+                    {routeData.steps.map((step, idx) => (
+                      <div key={step.id} className="py-2 text-xs flex items-start gap-2">
+                        <span className="w-4 h-4 rounded-full bg-teal-100 text-teal-700 font-bold text-[10px] flex items-center justify-center shrink-0 mt-0.5">
+                          {idx + 1}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-gray-700 font-medium leading-snug">{step.instruction}</p>
+                          <span className="text-[10px] text-gray-400 font-semibold">
+                            {step.distanceText} • {step.durationText}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Actions */}
+                <div className="flex gap-2 pt-0.5">
+                  <button
+                    onClick={toggleNavigationMode}
+                    className={`flex-1 py-2 px-3 rounded-xl font-bold text-xs transition flex items-center justify-center gap-1.5 ${
+                      isNavigating
+                        ? 'bg-red-500 hover:bg-red-600 text-white'
+                        : 'bg-[#063b31] hover:bg-[#042c25] text-white'
+                    }`}
+                  >
+                    <Navigation className="w-3.5 h-3.5" />
+                    <span>{isNavigating ? 'Stop Nav' : 'Live Nav'}</span>
+                  </button>
+                  {routeDestination && (
+                    <a
+                      href={buildGoogleMapsDirectionsUrl(effectiveOrigin, routeDestination, travelMode)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="py-2 px-3 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold text-xs transition flex items-center justify-center gap-1"
+                      title="Open in Google Maps"
+                    >
+                      <span>Maps</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                </div>
+              </>
+            ) : null}
+          </div>
+        </div>
+      )}
+
+      {/* Floating Navigation & Perspective HUD Panel */}
       <div className="absolute bottom-6 right-16 z-10 flex flex-col gap-3">
         {/* Toggle Map Type button */}
         <button
@@ -438,29 +1046,31 @@ const ParkingMap = ({ lots, slots = null, center = { lat: 16.04527, lng: 120.491
           </span>
         </button>
 
-        {/* Toggle 2D / 3D Tilt button */}
-        {/* <button
-          onClick={toggle3D}
-          title="Toggle 2D / 3D Tilt View"
-          className={`w-12 h-12 bg-white/95 backdrop-blur shadow-lg border border-gray-100 rounded-2xl flex items-center justify-center transition-all duration-300 hover:scale-105 active:scale-95 ${
-            is3D ? 'text-parking-primary border-parking-primary/30 bg-teal-50' : 'text-gray-600 hover:text-gray-800'
-          }`}
-        >
-          <Eye className="w-5 h-5" />
-          <span className="absolute -top-1 -right-1 text-[8px] font-bold px-1 py-0.5 rounded-full bg-teal-500 text-white leading-none">
-            {is3D ? '3D' : '2D'}
-          </span>
-        </button> */}
-
-
+        {/* Toggle Live Routes API Directions button */}
+        {enableDirections && activeRouteLot && (
+          <button
+            onClick={handleToggleRoutePanel}
+            title={showRoute ? 'Hide Live Route' : 'Show Live Route (Routes API)'}
+            className={`relative w-12 h-12 bg-white/95 backdrop-blur shadow-lg border rounded-2xl flex items-center justify-center transition-all duration-300 hover:scale-105 active:scale-95 ${
+              showRoute
+                ? 'text-teal-700 border-teal-400 bg-teal-50'
+                : 'text-gray-600 hover:text-gray-800 border-gray-100'
+            }`}
+          >
+            <RouteIcon className="w-5 h-5" />
+            <span className="absolute -top-1.5 -right-1.5 text-[7px] font-extrabold px-1.5 py-0.5 rounded-full bg-teal-600 text-white uppercase tracking-tighter leading-none">
+              {showRoute && routeData ? routeData.durationText.replace(' mins', 'm').replace(' min', 'm') : 'Go'}
+            </span>
+          </button>
+        )}
 
         {/* Dynamic Orientation Compass Navigation button */}
         <button
           onClick={toggleNavigationMode}
           title="Toggle Rotation Compass Navigation"
           className={`relative w-12 h-12 bg-white/95 backdrop-blur shadow-lg border border-gray-100 rounded-2xl flex items-center justify-center transition-all duration-300 hover:scale-105 active:scale-95 ${
-            isNavigating 
-              ? 'text-parking-primary border-parking-primary/30 bg-teal-50 animate-pulse' 
+            isNavigating
+              ? 'text-parking-primary border-parking-primary/30 bg-teal-50 animate-pulse'
               : 'text-gray-600 hover:text-gray-800'
           }`}
         >

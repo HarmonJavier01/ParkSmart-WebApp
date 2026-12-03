@@ -2,7 +2,7 @@ import { useParams, useNavigate } from 'react-router-dom';
 import { 
   MapPin, Clock, Banknote, ArrowLeft, Star, Heart, 
   Camera, ThumbsUp, X, ChevronLeft, ChevronRight,
-  MessageSquare, CheckCircle, Info, ExternalLink
+  MessageSquare, CheckCircle, Info, ExternalLink, Navigation
 } from 'lucide-react';
 import SlotGrid from '../../components/parking/SlotGrid.jsx';
 import SlotDetailModal from '../../components/parking/SlotDetailModal.jsx';
@@ -77,6 +77,7 @@ const LotDetailPage = () => {
 
   // Notifications
   const [toastMessage, setToastMessage] = useState('');
+  const [routeRequestNonce, setRouteRequestNonce] = useState(0);
 
 
 
@@ -402,11 +403,28 @@ const LotDetailPage = () => {
 
           {/* Interactive Google Map below the Slot Grid */}
           <div className="card shadow-lg border border-gray-100/50 p-3 bg-white rounded-2xl h-[380px] overflow-hidden relative">
-            <div className="absolute top-5 left-5 z-10 bg-white/95 backdrop-blur px-3 py-1.5 rounded-xl border border-gray-100 shadow-sm flex items-center gap-1.5">
-              <MapPin className="w-4 h-4 text-parking-primary" />
-              <span className="text-xs font-bold text-gray-800">Interactive Location Map</span>
+            <div className="absolute top-5 left-5 z-10 flex items-center gap-2">
+              <div className="bg-white/95 backdrop-blur px-3 py-1.5 rounded-xl border border-gray-100 shadow-sm flex items-center gap-1.5">
+                <MapPin className="w-4 h-4 text-parking-primary" />
+                <span className="text-xs font-bold text-gray-800">Interactive Location Map</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRouteRequestNonce((n) => n + 1)}
+                className="bg-[#063b31] hover:bg-[#042c25] text-white px-3 py-1.5 rounded-xl shadow-sm flex items-center gap-1.5 text-xs font-bold transition"
+              >
+                <Navigation className="w-3.5 h-3.5" />
+                <span>Live Directions</span>
+              </button>
             </div>
-            <ParkingMap lots={[lot]} slots={slots} center={{ lat: lot.lat || 16.04527, lng: lot.lng || 120.49119 }} zoom={19} />
+            <ParkingMap
+              lots={[lot]}
+              slots={slots}
+              center={{ lat: lot.lat || 16.04527, lng: lot.lng || 120.49119 }}
+              zoom={19}
+              selectedRouteLotId={lot._id}
+              routeRequestNonce={routeRequestNonce}
+            />
           </div>
         </div>
 

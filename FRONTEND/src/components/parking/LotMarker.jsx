@@ -1,11 +1,11 @@
 import { useState } from 'react';
 import { Marker, InfoWindow } from '@react-google-maps/api';
 import { useNavigate } from 'react-router-dom';
-import { Star } from 'lucide-react';
+import { Star, Navigation } from 'lucide-react';
 
 import { normalizeImageUrl, handleImageError } from '../../utils/imageHelper.js';
 
-const LotMarker = ({ lot, isHovered }) => {
+const LotMarker = ({ lot, isHovered, onGetDirections }) => {
   const navigate = useNavigate();
   const [isLocalHovered, setIsLocalHovered] = useState(false);
   const available = lot.availableSlots || 0;
@@ -84,8 +84,20 @@ const LotMarker = ({ lot, isHovered }) => {
                 </span>
               </div>
 
-              {/* Circle action buttons (Save) */}
+              {/* Circle action buttons (Directions & Save) */}
               <div className="flex items-center gap-1.5 shrink-0">
+                {onGetDirections && (
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onGetDirections(lot);
+                    }}
+                    className="w-7.5 h-7.5 p-1.5 rounded-full bg-teal-50 text-teal-600 flex items-center justify-center hover:bg-teal-100 transition shadow-sm border border-teal-200/60"
+                    title="Get Live Directions"
+                  >
+                    <Navigation className="w-3.5 h-3.5" />
+                  </button>
+                )}
                 <button 
                   onClick={(e) => {
                     e.stopPropagation();

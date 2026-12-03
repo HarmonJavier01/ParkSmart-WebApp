@@ -42,6 +42,8 @@ const ParkingSearchPage = ({ isTab = false }) => {
   const [selectedSlotType, setSelectedSlotType] = useState('all');
   const [sortBy, setSortBy] = useState('distance');
   const [hoveredLotId, setHoveredLotId] = useState(null);
+  const [selectedRouteLotId, setSelectedRouteLotId] = useState(null);
+  const [routeRequestNonce, setRouteRequestNonce] = useState(0);
 
   const [mapCenter, setMapCenter] = useState({ lat: 16.04527, lng: 120.49119 });
   const [searchedPlace, setSearchedPlace] = useState(null);
@@ -150,6 +152,10 @@ const ParkingSearchPage = ({ isTab = false }) => {
                 lot={lot} 
                 onMouseEnter={() => setHoveredLotId(lot._id)}
                 onMouseLeave={() => setHoveredLotId(null)}
+                onGetDirections={(targetLot) => {
+                  setSelectedRouteLotId(targetLot._id);
+                  setRouteRequestNonce((n) => n + 1);
+                }}
               />
             ))}
             {filteredLots.length === 0 && (
@@ -167,6 +173,8 @@ const ParkingSearchPage = ({ isTab = false }) => {
             zoom={19}
             searchedPlace={searchedPlace} 
             hoveredLotId={hoveredLotId}
+            selectedRouteLotId={selectedRouteLotId}
+            routeRequestNonce={routeRequestNonce}
           />
         </div>
       </div>
